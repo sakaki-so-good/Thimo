@@ -1,5 +1,5 @@
 'use strict';
-const CACHE = 'thimo-v7';
+const CACHE = 'thimo-v8';
 const ASSETS = [
   '.',
   'index.html',
@@ -20,18 +20,17 @@ self.addEventListener('activate', (e) => {
   );
 });
 
+// Network-first: always try the server so updates apply immediately.
+// Cache is only an offline fallback.
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
   e.respondWith(
-    caches.match(e.request, { ignoreSearch: true }).then((cached) => {
-      const network = fetch(e.request).then((res) => {
-        if (res.ok && new URL(e.request.url).origin === self.location.origin) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(e.request, copy));
-        }
-        return res;
-      }).catch(() => cached);
-      return cached || network;
-    })
+    fetch(e.request).then((res) => {
+      if (res.ok && new URL(e.request.url).origin === self.location.origin) {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(e.request, copy));
+      }
+      return res;
+    }).catch(() => caches.match(e.request, { ignoreSearch: true }))
   );
 });
