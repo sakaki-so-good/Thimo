@@ -1,0 +1,596 @@
+'use strict';
+/* Thimo — local-only memo PWA. Data lives in IndexedDB on this device. */
+
+/* ---------- pure helpers (also used by tests under Node) ---------- */
+
+const DATE_FILE_RE = /(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\.md$/i;
+
+function isExcludedPath(name) {
+  const base = name.split('/').pop() || '';
+  if (name.includes('__MACOSX/') || base.startsWith('._')) return true;
+  if (/^thino\.md$/i.test(base)) return true;
+  if (/^無題のファイル.*\.md$/i.test(base)) return true;
+  return false;
+}
+
+/* Parse one Obsidian daily-note file into memos.
+   Lines: "- HH:MM text" starts a memo; indented lines continue it;
+   time-less bullets and plain paragraph blocks become memos at 00:00
+   (ordered by appearance within the day). */
+function parseDailyNote(filename, content) {
+  const m = DATE_FILE_RE.exec(filename);
+  if (!m) return [];
+  const year = +m[1], month = +m[2], day = +m[3];
+  const memos = [];
+  let current = null;
+  let seq = 0;
+  const push = (text, hour, minute) => {
+    const ts = new Date(year, month - 1, day, hour, minute, seq % 60, Math.floor(seq / 60)).getTime();
+    seq += 1;
+    current = { ts, text };
+    memos.push(current);
+  };
+  let prevWasPlain = false;
+  for (const rawLine of String(content).replace(/\r\n?/g, '\n').split('\n')) {
+    const line = rawLine.replace(/\s+$/, '');
+    if (!line.trim()) { prevWasPlain = false; continue; }
+    if (/^#{1,6}\s/.test(line)) { prevWasPlain = false; continue; }
+    let mm;
+    if ((mm = /^[-*]\s+(?:\[[ xX]\]\s*)?(\d{1,2}):(\d{2})(?:\s+|$)(.*)$/.exec(line))) {
+      push(mm[3], Math.min(+mm[1], 23), Math.min(+mm[2], 59));
+      prevWasPlain = false;
+    } else if ((mm = /^[-*]\s+(?:\[[ xX]\]\s*)?(.*)$/.exec(line))) {
+      if (mm[1].trim()) push(mm[1], 0, 0);
+      prevWasPlain = false;
+    } else if (/^\s/.test(line)) {
+      const text = line.replace(/^\s{1,4}/, '');
+      if (current) current.text += '\n' + text;
+      else if (text.trim()) push(text, 0, 0);
+      prevWasPlain = false;
+    } else {
+      if (prevWasPlain && current) current.text += '\n' + line;
+      else push(line, 0, 0);
+      prevWasPlain = true;
+    }
+  }
+  return memos
+    .map((x) => ({ ts: x.ts, text: x.text.replace(/^\n+|\n+$/g, '').trim() }))
+    .filter((x) => x.text.length > 0);
+}
+
+function extractTags(text) {
+  const tags = [];
+  const re = /(^|\s)#([^\s#]+)/g;
+  let m;
+  while ((m = re.exec(text)) !== null) tags.push(m[2]);
+  return tags;
+}
+
+/* Minimal ZIP reader: central directory + store/deflate-raw.
+   Filenames are decoded as UTF-8 bytes directly (macOS zips often
+   omit the UTF-8 flag, which would garble Japanese names). */
+async function unzipTextFiles(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(arrayBuffer);
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= 0 && i >= bytes.length - 22 - 65536; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('zipとして読めませんでした');
+  const count = view.getUint16(eocd + 10, true);
+  let offset = view.getUint32(eocd + 16, true);
+  const decoder = new TextDecoder('utf-8');
+  const files = [];
+  for (let n = 0; n < count; n++) {
+    if (view.getUint32(offset, true) !== 0x02014b50) break;
+    const method = view.getUint16(offset + 10, true);
+    const compSize = view.getUint32(offset + 20, true);
+    const nameLen = view.getUint16(offset + 28, true);
+    const extraLen = view.getUint16(offset + 30, true);
+    const commentLen = view.getUint16(offset + 32, true);
+    const localOffset = view.getUint32(offset + 42, true);
+    const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLen));
+    offset += 46 + nameLen + extraLen + commentLen;
+    if (name.endsWith('/') || isExcludedPath(name) || !DATE_FILE_RE.test(name)) continue;
+    if (view.getUint32(localOffset, true) !== 0x04034b50) continue;
+    const lNameLen = view.getUint16(localOffset + 26, true);
+    const lExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const comp = bytes.subarray(dataStart, dataStart + compSize);
+    let text;
+    if (method === 0) {
+      text = decoder.decode(comp);
+    } else if (method === 8) {
+      const stream = new Blob([comp]).stream()
+        .pipeThrough(new DecompressionStream('deflate-raw'));
+      text = await new Response(stream).text();
+    } else {
+      continue;
+    }
+    files.push({ name, text });
+  }
+  return files;
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { parseDailyNote, extractTags, unzipTextFiles, isExcludedPath, DATE_FILE_RE };
+}
+
+/* ---------- browser app ---------- */
+
+if (typeof document !== 'undefined') {
+  const $ = (id) => document.getElementById(id);
+  const timelineEl = $('timeline'), scroller = $('scroller'), input = $('input');
+  const sendBtn = $('send'), toastEl = $('toast');
+  let memos = [];           // {id, ts, text, imageId|null}
+  let filterTag = null, query = '';
+  let pendingImage = null;  // Blob
+  let pendingImageId = null; // draft image stored in IndexedDB
+  let sending = false;
+  let editingId = null;      // memo being edited inline in the list
+  let editingText = null;    // its in-progress text (survives re-renders)
+  const objectUrls = new Map();
+
+  /* IndexedDB */
+  const dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open('thimo', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore('memos', { keyPath: 'id' });
+      db.createObjectStore('images', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  async function tx(store, mode, fn) {
+    const db = await dbPromise;
+    return new Promise((resolve, reject) => {
+      const t = db.transaction(store, mode);
+      const req = fn(t.objectStore(store));
+      t.oncomplete = () => resolve(req && req.result);
+      t.onerror = () => reject(t.error);
+    });
+  }
+  const idbAll = (store) => tx(store, 'readonly', (s) => s.getAll());
+  const idbPut = (store, val) => tx(store, 'readwrite', (s) => s.put(val));
+  const idbDel = (store, key) => tx(store, 'readwrite', (s) => s.delete(key));
+  const idbGet = (store, key) => tx(store, 'readonly', (s) => s.get(key));
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => toastEl.classList.remove('show'), 3200);
+  }
+
+  const fmtDate = (ts) => {
+    const d = new Date(ts), now = new Date();
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const yest = new Date(now); yest.setDate(now.getDate() - 1);
+    if (sameDay(d, now)) return '今日';
+    if (sameDay(d, yest)) return '昨日';
+    const wd = '日月火水木金土'[d.getDay()];
+    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日（${wd}）`;
+  };
+  const fmtTime = (ts) => {
+    const d = new Date(ts);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  };
+  const dayKey = (ts) => { const d = new Date(ts); return d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate(); };
+
+  function renderTextWithTags(el, text) {
+    const re = /(^|\s)(#[^\s#]+)/g;
+    let last = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      const tagStart = m.index + m[1].length;
+      el.appendChild(document.createTextNode(text.slice(last, tagStart)));
+      const span = document.createElement('span');
+      span.className = 'tag';
+      span.textContent = m[2];
+      span.dataset.tag = m[2].slice(1);
+      el.appendChild(span);
+      last = tagStart + m[2].length;
+    }
+    el.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  async function imageUrl(imageId) {
+    if (objectUrls.has(imageId)) return objectUrls.get(imageId);
+    const rec = await idbGet('images', imageId);
+    if (!rec) return null;
+    const url = URL.createObjectURL(rec.blob);
+    objectUrls.set(imageId, url);
+    return url;
+  }
+
+  function visibleMemos() {
+    return memos.filter((x) => {
+      if (filterTag && !extractTags(x.text).includes(filterTag)) return false;
+      if (query && !x.text.toLowerCase().includes(query)) return false;
+      return true;
+    });
+  }
+
+  function render() {
+    const list = visibleMemos().slice().reverse(); // newest first
+    timelineEl.textContent = '';
+    if (!list.length) {
+      const div = document.createElement('div');
+      div.className = 'empty';
+      div.textContent = memos.length ? '見つかりません' : 'まだ何もありません';
+      timelineEl.appendChild(div);
+      return;
+    }
+    for (const memo of list) {
+      const row = document.createElement('div');
+      row.className = 'memo' + (memo.id === editingId ? ' editing' : '');
+      row.dataset.id = memo.id;
+      const body = document.createElement('div');
+      body.className = 'body';
+      if (memo.id === editingId) {
+        const area = document.createElement('textarea');
+        area.className = 'editarea';
+        area.value = editingText !== null ? editingText : memo.text;
+        area.rows = 1;
+        area.setAttribute('aria-label', 'メモを編集');
+        const fit = () => { area.style.height = 'auto'; area.style.height = area.scrollHeight + 'px'; };
+        area.addEventListener('input', () => { editingText = area.value; fit(); });
+        body.appendChild(area);
+        requestAnimationFrame(fit);
+      } else {
+        renderTextWithTags(body, memo.text);
+      }
+      if (memo.imageId) {
+        const img = document.createElement('img');
+        img.className = 'thumb';
+        img.alt = '';
+        imageUrl(memo.imageId).then((url) => { if (url) img.src = url; });
+        img.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const url = await imageUrl(memo.imageId);
+          if (url) { $('viewerimg').src = url; $('viewer').classList.add('open'); }
+        });
+        body.appendChild(img);
+      }
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = fmtDate(memo.ts) + ' ' + fmtTime(memo.ts);
+      row.append(body, meta);
+      if (memo.id === editingId) {
+        const actions = document.createElement('div');
+        actions.className = 'editactions';
+        const mkBtn = (label, cls, fn) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = cls;
+          b.textContent = label;
+          b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+          return b;
+        };
+        actions.append(
+          mkBtn('保存', 'save', () => commitEditing()),
+          mkBtn('取消', '', () => cancelEditing()),
+          mkBtn('削除', 'delete', () => deleteEditing())
+        );
+        row.appendChild(actions);
+      }
+      timelineEl.appendChild(row);
+    }
+  }
+
+  async function reload() {
+    memos = (await idbAll('memos')).sort((a, b) => a.ts - b.ts);
+    render();
+  }
+
+  /* blank page composer + draft */
+  const DRAFT_KEY = 'thimo-draft';
+  const DRAFT_IMAGE_ID = 'draft-image';
+  function saveDraft() {
+    try { localStorage.setItem(DRAFT_KEY, input.value); } catch (_) {}
+  }
+  function syncComposer() {
+    sendBtn.disabled = sending || (!input.value.trim() && !pendingImage);
+  }
+  input.addEventListener('input', () => { saveDraft(); syncComposer(); });
+  // Enter inserts a newline; only the send button submits.
+  async function send() {
+    const text = input.value.trim();
+    if (sending || (!text && !pendingImage)) return;
+    sending = true;
+    syncComposer();
+    if (navigator.vibrate) navigator.vibrate(10);
+    input.classList.add('sending');
+    $('preview').classList.remove('open');
+    let imageId = null;
+    if (pendingImage) {
+      imageId = newId();
+      await idbPut('images', { id: imageId, blob: pendingImage });
+      await idbDel('images', DRAFT_IMAGE_ID);
+    }
+    await idbPut('memos', { id: newId(), ts: Date.now(), text, imageId });
+    await new Promise((r) => setTimeout(r, 360));
+    input.value = '';
+    pendingImage = null;
+    pendingImageId = null;
+    saveDraft();
+    input.classList.remove('sending');
+    sending = false;
+    syncComposer();
+    await reload();
+    input.focus();
+  }
+  sendBtn.addEventListener('click', send);
+
+  $('attach').addEventListener('click', () => $('imagefile').click());
+  $('imagefile').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    pendingImage = file;
+    pendingImageId = DRAFT_IMAGE_ID;
+    await idbPut('images', { id: DRAFT_IMAGE_ID, blob: file });
+    $('previewimg').src = URL.createObjectURL(file);
+    $('preview').classList.add('open');
+    syncComposer();
+    input.focus();
+  });
+  $('previewclear').addEventListener('click', async () => {
+    pendingImage = null;
+    pendingImageId = null;
+    await idbDel('images', DRAFT_IMAGE_ID);
+    $('preview').classList.remove('open');
+    syncComposer();
+    input.focus();
+  });
+
+  async function restoreDraft() {
+    try { input.value = localStorage.getItem(DRAFT_KEY) || ''; } catch (_) {}
+    const rec = await idbGet('images', DRAFT_IMAGE_ID);
+    if (rec && rec.blob) {
+      pendingImage = rec.blob;
+      pendingImageId = DRAFT_IMAGE_ID;
+      $('previewimg').src = URL.createObjectURL(rec.blob);
+      $('preview').classList.add('open');
+    }
+    syncComposer();
+  }
+
+  /* view switching */
+  function showList() {
+    render();
+    $('writeview').hidden = true;
+    $('listview').hidden = false;
+    scroller.scrollTop = 0;
+  }
+  async function showWrite() {
+    await commitEditing();
+    $('listview').hidden = true;
+    $('writeview').hidden = false;
+    input.focus();
+  }
+  $('tolist').addEventListener('click', showList);
+  $('towrite').addEventListener('click', showWrite);
+  $('writeview').addEventListener('click', (e) => {
+    if (e.target === $('writeview')) input.focus();
+  });
+
+  /* inline editing in the list: tap a memo, edit it in place.
+     Moving on (another memo, tag filter, search, leaving the list)
+     saves the edit first, so changes are never silently lost. */
+  function startEditing(memo) {
+    editingId = memo.id;
+    editingText = memo.text;
+    render();
+    const area = timelineEl.querySelector('.memo.editing textarea.editarea');
+    if (area) {
+      area.focus();
+      area.setSelectionRange(area.value.length, area.value.length);
+      area.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  async function commitEditing() {
+    if (!editingId) return;
+    const memo = memos.find((x) => x.id === editingId);
+    const text = (editingText !== null ? editingText : '').trim();
+    editingId = null;
+    editingText = null;
+    if (memo && text !== memo.text) {
+      if (!text && !memo.imageId) {
+        toast('空のメモは保存できません');
+      } else {
+        memo.text = text;
+        await idbPut('memos', memo);
+      }
+    }
+    render();
+  }
+  function cancelEditing() {
+    editingId = null;
+    editingText = null;
+    render();
+  }
+  async function deleteEditing() {
+    const memo = memos.find((x) => x.id === editingId);
+    if (!memo) return;
+    if (!window.confirm('このメモを削除しますか？')) return;
+    editingId = null;
+    editingText = null;
+    await idbDel('memos', memo.id);
+    if (memo.imageId) await idbDel('images', memo.imageId);
+    await reload();
+    toast('削除しました');
+  }
+
+  /* timeline taps: tag filter / inline edit */
+  timelineEl.addEventListener('click', async (e) => {
+    if (e.target.closest('textarea.editarea, .editactions')) return;
+    const tagEl = e.target.closest('.tag');
+    if (tagEl) {
+      await commitEditing();
+      filterTag = tagEl.dataset.tag;
+      $('filterlabel').textContent = '#' + filterTag;
+      $('filterbar').classList.add('open');
+      render();
+      return;
+    }
+    const row = e.target.closest('.memo');
+    if (!row) { await commitEditing(); return; }
+    if (row.dataset.id === editingId) return;
+    const memo = memos.find((x) => x.id === row.dataset.id);
+    if (!memo) return;
+    await commitEditing();
+    startEditing(memo);
+  });
+  scroller.addEventListener('click', async (e) => {
+    if (e.target === scroller) await commitEditing();
+  });
+  $('filterclear').addEventListener('click', async () => {
+    await commitEditing();
+    filterTag = null;
+    $('filterbar').classList.remove('open');
+    render();
+  });
+
+  /* search */
+  $('searchbtn').addEventListener('click', async () => {
+    await commitEditing();
+    const bar = $('searchbar');
+    bar.classList.toggle('open');
+    if (bar.classList.contains('open')) $('search').focus();
+    else { query = ''; $('search').value = ''; render(); }
+  });
+  $('search').addEventListener('input', (e) => {
+    query = e.target.value.trim().toLowerCase();
+    render();
+  });
+
+  /* menu / import / backup */
+  $('menubtn').addEventListener('click', async () => {
+    await commitEditing();
+    $('menunote').textContent = `メモ ${memos.length} 件。データはこの端末の中だけに保存されます。`;
+    $('menubackdrop').classList.add('open');
+  });
+  for (const id of ['menubackdrop']) {
+    $(id).addEventListener('click', (e) => { if (e.target === $(id)) $(id).classList.remove('open'); });
+  }
+  $('viewer').addEventListener('click', () => $('viewer').classList.remove('open'));
+
+  async function addMemosDedup(candidates) {
+    const seen = new Set(memos.map((x) => x.ts + '\n' + x.text));
+    let added = 0, skipped = 0;
+    for (const c of candidates) {
+      const key = c.ts + '\n' + c.text;
+      if (seen.has(key)) { skipped += 1; continue; }
+      seen.add(key);
+      await idbPut('memos', { id: newId(), ts: c.ts, text: c.text, imageId: c.imageId || null });
+      added += 1;
+    }
+    return { added, skipped };
+  }
+
+  $('importobsidian').addEventListener('click', () => $('obsidianfile').click());
+  $('obsidianfile').addEventListener('change', async (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    $('menubackdrop').classList.remove('open');
+    if (!files.length) return;
+    toast('取り込み中…');
+    try {
+      const candidates = [];
+      let fileCount = 0;
+      for (const file of files) {
+        if (/\.zip$/i.test(file.name)) {
+          const entries = await unzipTextFiles(await file.arrayBuffer());
+          fileCount += entries.length;
+          for (const entry of entries) candidates.push(...parseDailyNote(entry.name, entry.text));
+        } else if (/\.md$/i.test(file.name) && !isExcludedPath(file.name) && DATE_FILE_RE.test(file.name)) {
+          fileCount += 1;
+          candidates.push(...parseDailyNote(file.name, await file.text()));
+        }
+      }
+      const { added, skipped } = await addMemosDedup(candidates);
+      await reload();
+      toast(`${fileCount}ファイルから ${added}件追加（重複${skipped}件スキップ）`);
+    } catch (err) {
+      toast('取り込みに失敗しました: ' + err.message);
+    }
+  });
+
+  const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+
+  $('exportbackup').addEventListener('click', async () => {
+    const out = { app: 'thimo', version: 1, exportedAt: new Date().toISOString(), memos: [] };
+    for (const memo of memos) {
+      const entry = { ts: memo.ts, text: memo.text };
+      if (memo.imageId) {
+        const rec = await idbGet('images', memo.imageId);
+        if (rec) entry.image = await blobToDataUrl(rec.blob);
+      }
+      out.memos.push(entry);
+    }
+    const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
+    const file = new File([blob], 'thimo-backup.json', { type: 'application/json' });
+    $('menubackdrop').classList.remove('open');
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; } catch (_) { /* fall through */ }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'thimo-backup.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  });
+
+  $('importbackup').addEventListener('click', () => $('backupfile').click());
+  $('backupfile').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    $('menubackdrop').classList.remove('open');
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (data.app !== 'thimo' || !Array.isArray(data.memos)) throw new Error('Thimoのバックアップではありません');
+      const candidates = [];
+      for (const entry of data.memos) {
+        let imageId = null;
+        if (entry.image) {
+          imageId = newId();
+          const blob = await (await fetch(entry.image)).blob();
+          await idbPut('images', { id: imageId, blob });
+        }
+        candidates.push({ ts: entry.ts, text: entry.text, imageId });
+      }
+      const { added, skipped } = await addMemosDedup(candidates);
+      await reload();
+      toast(`${added}件追加（重複${skipped}件スキップ）`);
+    } catch (err) {
+      toast('読み込みに失敗しました: ' + err.message);
+    }
+  });
+
+  /* iOS keyboard: keep composer above it */
+  function fitViewport() {
+    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    document.body.style.setProperty('--vvh', h + 'px');
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', fitViewport);
+    window.visualViewport.addEventListener('scroll', fitViewport);
+  }
+  window.addEventListener('orientationchange', fitViewport);
+  fitViewport();
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+  reload().then(restoreDraft).then(() => { input.focus(); });
+}

@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Thimo</title>
+<meta name="theme-color" content="#ffffff">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Thimo">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="icon" href="icon.svg">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; background: #fff; color: #111; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    height: var(--vvh, 100dvh);
+    overflow: hidden;
+  }
+  button { font: inherit; cursor: pointer; }
+
+  /* ---------- write view: a blank page ---------- */
+  #writeview { height: 100%; display: flex; flex-direction: column; }
+  #writeview[hidden], #listview[hidden] { display: none; }
+  #input {
+    flex: 1; width: 100%; max-width: 680px; margin: 0 auto;
+    border: 0; outline: none; resize: none; background: #fff; color: #111;
+    font: inherit; font-size: 17px; line-height: 1.9;
+    padding: calc(env(safe-area-inset-top) + 64px) 30px 24px;
+    caret-color: #111;
+    transition: opacity .35s ease, transform .35s ease, filter .35s ease;
+  }
+  #input.sending { opacity: 0; transform: translateY(-8px); filter: blur(3px); }
+  #preview {
+    max-width: 680px; width: 100%; margin: 0 auto; padding: 0 30px;
+    display: none; align-items: center; gap: 10px;
+  }
+  #preview.open { display: flex; }
+  #preview img { height: 52px; border-radius: 8px; }
+  #preview button { border: 0; background: none; color: #bbb; font-size: 18px; padding: 6px; }
+  #writebar {
+    flex: 0 0 auto; max-width: 680px; width: 100%; margin: 0 auto;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 22px calc(env(safe-area-inset-bottom) + 14px);
+  }
+  #tolist {
+    border: 0; background: none; color: #bbb; font-size: 13px;
+    letter-spacing: .12em; padding: 10px 6px;
+  }
+  #writeactions { display: flex; align-items: center; gap: 14px; }
+  #attach {
+    border: 0; background: none; color: #bbb; font-size: 20px; font-weight: 300;
+    line-height: 1; padding: 8px 4px;
+  }
+  #send {
+    border: 0; border-radius: 999px; background: #111; color: #fff;
+    font-size: 14px; letter-spacing: .08em; padding: 9px 22px;
+    transition: background .2s, color .2s;
+  }
+  #send:disabled { background: #f0f0f0; color: #ccc; }
+
+  /* ---------- list view ---------- */
+  #listview { height: 100%; display: flex; flex-direction: column; }
+  #listbar {
+    flex: 0 0 auto; max-width: 680px; width: 100%; margin: 0 auto;
+    display: flex; align-items: center; justify-content: flex-end;
+    padding: calc(env(safe-area-inset-top) + 12px) 22px 4px;
+  }
+  /* mirrors #writebar: 「書く」 sits where 「一覧」 sits on the write view */
+  #listbottom {
+    flex: 0 0 auto; max-width: 680px; width: 100%; margin: 0 auto;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 22px calc(env(safe-area-inset-bottom) + 14px);
+    background: #fff;
+  }
+  #towrite {
+    border: 0; background: none; color: #bbb; font-size: 13px;
+    letter-spacing: .12em; padding: 10px 6px;
+  }
+  #listtools { display: flex; align-items: center; gap: 2px; }
+  .iconbtn {
+    border: 0; background: none; color: #bbb; font-size: 17px; line-height: 1;
+    width: 38px; height: 38px; border-radius: 50%; padding: 0;
+  }
+  .iconbtn:active { background: #f5f5f5; }
+  #searchbar, #filterbar {
+    flex: 0 0 auto; max-width: 680px; width: 100%; margin: 0 auto;
+    padding: 2px 28px 8px; display: none;
+  }
+  #searchbar.open, #filterbar.open { display: block; }
+  #search {
+    width: 100%; border: 0; border-bottom: 1px solid #eee; outline: none;
+    font: inherit; font-size: 16px; padding: 6px 2px; background: #fff; border-radius: 0;
+  }
+  #filterbar { font-size: 13px; color: #999; }
+  #filterbar button {
+    border: 0; background: none; color: #999; font-size: 13px;
+    text-decoration: underline; text-underline-offset: 3px; padding: 0 0 0 10px;
+  }
+  #scroller { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  #timeline { max-width: 680px; margin: 0 auto; padding: 26px 30px 60px; }
+  .memo { margin-bottom: 38px; cursor: pointer; }
+  .memo .body {
+    font-size: 16px; line-height: 1.8; white-space: pre-wrap; word-break: break-word;
+  }
+  .memo .meta { color: #c8c8c8; font-size: 11px; letter-spacing: .04em; margin-top: 7px; }
+  .memo img.thumb {
+    display: block; max-width: 100%; max-height: 360px; border-radius: 10px;
+    margin-top: 12px; cursor: zoom-in;
+  }
+  .tag { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: #ddd; cursor: pointer; }
+  .memo.editing { cursor: default; }
+  .memo textarea.editarea {
+    display: block; width: 100%; border: 0; outline: none; resize: none;
+    background: transparent; color: #111; font: inherit;
+    font-size: 16px; line-height: 1.8; padding: 0; margin: 0;
+    caret-color: #111; overflow: hidden;
+  }
+  .editactions {
+    display: flex; align-items: center; gap: 20px; margin-top: 10px;
+  }
+  .editactions button {
+    border: 0; background: none; font-size: 13px; letter-spacing: .08em;
+    color: #999; padding: 6px 2px;
+  }
+  .editactions button.save { color: #111; }
+  .editactions button.delete { color: #a33; margin-left: auto; }
+  .empty { text-align: center; color: #ccc; margin-top: 32vh; font-size: 14px; letter-spacing: .08em; }
+
+  /* ---------- sheets / viewer / toast ---------- */
+  .sheet-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,.22); display: none; z-index: 20;
+  }
+  .sheet-backdrop.open { display: block; }
+  .sheet {
+    position: absolute; left: 0; right: 0; bottom: 0; background: #fff;
+    border-radius: 18px 18px 0 0; padding: 10px 24px calc(env(safe-area-inset-bottom) + 22px);
+    max-width: 680px; margin: 0 auto;
+  }
+  .sheet h2 { font-size: 13px; font-weight: 500; color: #999; letter-spacing: .08em; margin: 14px 0 8px; }
+  .sheet .row {
+    display: block; width: 100%; text-align: left; border: 0; background: none;
+    font-size: 16px; padding: 14px 0; cursor: pointer; color: #111;
+    border-bottom: 1px solid #f5f5f5;
+  }
+  .sheet .row:last-child { border-bottom: 0; }
+  .sheet .row.danger { color: #b00; }
+  .sheet .note { color: #bbb; font-size: 12px; line-height: 1.7; margin-top: 14px; }
+  #viewer {
+    position: fixed; inset: 0; background: #fff; z-index: 30; display: none;
+    align-items: center; justify-content: center;
+  }
+  #viewer.open { display: flex; }
+  #viewer img { max-width: 100%; max-height: 100%; }
+  #toast {
+    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 84px);
+    transform: translateX(-50%); background: #111; color: #fff; font-size: 13px;
+    padding: 9px 16px; border-radius: 999px; opacity: 0; pointer-events: none;
+    transition: opacity .25s; z-index: 40; white-space: nowrap; max-width: 92vw;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<section id="writeview">
+  <textarea id="input" aria-label="メモ"></textarea>
+  <div id="preview"><img id="previewimg" alt=""><button id="previewclear" aria-label="画像を取り消す">×</button></div>
+  <div id="writebar">
+    <button id="tolist">一覧</button>
+    <div id="writeactions">
+      <button id="attach" aria-label="画像を添付">＋</button>
+      <button id="send" disabled>送信</button>
+    </div>
+  </div>
+</section>
+
+<section id="listview" hidden>
+  <div id="listbar">
+    <div id="listtools">
+      <button class="iconbtn" id="searchbtn" aria-label="検索">⌕</button>
+      <button class="iconbtn" id="menubtn" aria-label="メニュー">···</button>
+    </div>
+  </div>
+  <div id="searchbar"><input id="search" type="search" placeholder="検索" autocomplete="off"></div>
+  <div id="filterbar"><span id="filterlabel"></span><button id="filterclear">解除</button></div>
+  <main id="scroller"><div id="timeline"></div></main>
+  <div id="listbottom">
+    <button id="towrite">書く</button>
+  </div>
+</section>
+
+<div class="sheet-backdrop" id="menubackdrop">
+  <div class="sheet">
+    <h2>メニュー</h2>
+    <button class="row" id="importobsidian">Obsidianの日記帳を取り込む（zip / .md）</button>
+    <button class="row" id="exportbackup">バックアップを書き出す（JSON）</button>
+    <button class="row" id="importbackup">バックアップを読み込む（JSON）</button>
+    <div class="note" id="menunote"></div>
+  </div>
+</div>
+
+<div id="viewer"><img id="viewerimg" alt=""></div>
+<div id="toast"></div>
+
+<input type="file" id="imagefile" accept="image/*" hidden>
+<input type="file" id="obsidianfile" accept=".zip,.md,application/zip,text/markdown" multiple hidden>
+<input type="file" id="backupfile" accept=".json,application/json" hidden>
+
+<script src="app.js"></script>
+</body>
+</html>
