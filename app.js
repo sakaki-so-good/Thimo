@@ -151,6 +151,31 @@ if (typeof document !== 'undefined') {
     toast._t = setTimeout(() => toastEl.classList.remove('show'), 3200);
   }
 
+  /* File inputs are created on demand and removed right after use.
+     Keeping several form controls in the DOM makes iOS Safari show
+     its form accessory bar (^ v check) above the keyboard. */
+  function pickFiles({ accept, multiple = false }, onFiles) {
+    const el = document.createElement('input');
+    el.type = 'file';
+    el.accept = accept;
+    el.multiple = multiple;
+    el.hidden = true;
+    const cleanup = () => el.remove();
+    el.addEventListener('change', () => {
+      const files = [...el.files];
+      cleanup();
+      onFiles(files);
+    });
+    el.addEventListener('cancel', cleanup);
+    // Fallback for browsers without the cancel event: if focus returns
+    // and nothing was chosen, drop the element so it cannot linger.
+    window.addEventListener('focus', () => {
+      setTimeout(() => { if (!el.files.length) cleanup(); }, 1000);
+    }, { once: true });
+    document.body.appendChild(el);
+    el.click();
+  }
+
   const fmtDate = (ts) => {
     const d = new Date(ts), now = new Date();
     const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
@@ -310,10 +335,9 @@ if (typeof document !== 'undefined') {
   }
   sendBtn.addEventListener('click', send);
 
-  $('attach').addEventListener('click', () => $('imagefile').click());
-  $('imagefile').addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    e.target.value = '';
+  $('attach').addEventListener('click', () => {
+    pickFiles({ accept: 'image/*' }, async (files) => {
+    const file = files[0];
     if (!file) return;
     pendingImage = file;
     pendingImageId = DRAFT_IMAGE_ID;
@@ -322,6 +346,7 @@ if (typeof document !== 'undefined') {
     $('preview').classList.add('open');
     syncComposer();
     input.focus();
+    });
   });
   $('previewclear').addEventListener('click', async () => {
     pendingImage = null;
@@ -353,6 +378,7 @@ if (typeof document !== 'undefined') {
   }
   async function showWrite() {
     await commitEditing();
+    closeSearch();
     $('listview').hidden = true;
     $('writeview').hidden = false;
     input.focus();
@@ -367,6 +393,7 @@ if (typeof document !== 'undefined') {
      Moving on (another memo, tag filter, search, leaving the list)
      saves the edit first, so changes are never silently lost. */
   function startEditing(memo) {
+    closeSearch();
     editingId = memo.id;
     editingText = memo.text;
     render();
@@ -440,22 +467,40 @@ if (typeof document !== 'undefined') {
     render();
   });
 
-  /* search */
+  /* search: the input exists only while the search bar is open,
+     so it never triggers the iOS form accessory bar while writing
+     or editing. */
+  let searchInput = null;
+  function closeSearch() {
+    if (searchInput) { searchInput.remove(); searchInput = null; }
+    $('searchbar').classList.remove('open');
+    if (query) { query = ''; render(); }
+  }
+  function openSearch() {
+    if (searchInput) { searchInput.focus(); return; }
+    searchInput = document.createElement('input');
+    searchInput.id = 'search';
+    searchInput.type = 'search';
+    searchInput.placeholder = '検索';
+    searchInput.autocomplete = 'off';
+    searchInput.addEventListener('input', (e) => {
+      query = e.target.value.trim().toLowerCase();
+      render();
+    });
+    $('searchbar').appendChild(searchInput);
+    $('searchbar').classList.add('open');
+    searchInput.focus();
+  }
   $('searchbtn').addEventListener('click', async () => {
     await commitEditing();
-    const bar = $('searchbar');
-    bar.classList.toggle('open');
-    if (bar.classList.contains('open')) $('search').focus();
-    else { query = ''; $('search').value = ''; render(); }
-  });
-  $('search').addEventListener('input', (e) => {
-    query = e.target.value.trim().toLowerCase();
-    render();
+    if (searchInput) closeSearch();
+    else openSearch();
   });
 
   /* menu / import / backup */
   $('menubtn').addEventListener('click', async () => {
     await commitEditing();
+    closeSearch();
     $('menunote').textContent = `メモ ${memos.length} 件。データはこの端末の中だけに保存されます。`;
     $('menubackdrop').classList.add('open');
   });
@@ -477,10 +522,8 @@ if (typeof document !== 'undefined') {
     return { added, skipped };
   }
 
-  $('importobsidian').addEventListener('click', () => $('obsidianfile').click());
-  $('obsidianfile').addEventListener('change', async (e) => {
-    const files = [...e.target.files];
-    e.target.value = '';
+  $('importobsidian').addEventListener('click', () => {
+    pickFiles({ accept: '.zip,.md,application/zip,text/markdown', multiple: true }, async (files) => {
     $('menubackdrop').classList.remove('open');
     if (!files.length) return;
     toast('取り込み中…');
@@ -516,6 +559,7 @@ if (typeof document !== 'undefined') {
     } catch (err) {
       toast('取り込みに失敗しました: ' + err.message);
     }
+    });
   });
 
   const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
@@ -548,10 +592,9 @@ if (typeof document !== 'undefined') {
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   });
 
-  $('importbackup').addEventListener('click', () => $('backupfile').click());
-  $('backupfile').addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    e.target.value = '';
+  $('importbackup').addEventListener('click', () => {
+    pickFiles({ accept: '.json,application/json' }, async (files) => {
+    const file = files[0];
     $('menubackdrop').classList.remove('open');
     if (!file) return;
     try {
@@ -573,12 +616,14 @@ if (typeof document !== 'undefined') {
     } catch (err) {
       toast('読み込みに失敗しました: ' + err.message);
     }
+    });
   });
 
   /* iOS keyboard: keep composer above it */
   function fitViewport() {
     const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
     document.body.style.setProperty('--vvh', h + 'px');
+    document.body.classList.toggle('kb-open', h < window.innerHeight * 0.85);
   }
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', fitViewport);

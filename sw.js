@@ -1,5 +1,5 @@
 'use strict';
-const CACHE = 'thimo-v9';
+const CACHE = 'thimo-v10';
 const ASSETS = [
   '.',
   'index.html',
