@@ -13,10 +13,11 @@ function isExcludedPath(name) {
   return false;
 }
 
-/* Parse one Obsidian daily-note file into memos.
-   Lines: "- HH:MM text" starts a memo; indented lines continue it;
-   time-less bullets and plain paragraph blocks become memos at 00:00
-   (ordered by appearance within the day). */
+/* Parse one Obsidian daily-note file into Thino memos only.
+   A Thino memo starts with "- HH:MM" at line start (body may follow on
+   the same line or on tab-indented continuation lines). Tab-indented
+   lines belong to the current memo. Everything else (plain lines,
+   headings, time-less bullets) is not a Thino memo and is skipped. */
 function parseDailyNote(filename, content) {
   const m = DATE_FILE_RE.exec(filename);
   if (!m) return [];
@@ -24,37 +25,23 @@ function parseDailyNote(filename, content) {
   const memos = [];
   let current = null;
   let seq = 0;
-  const push = (text, hour, minute) => {
-    const ts = new Date(year, month - 1, day, hour, minute, seq % 60, Math.floor(seq / 60)).getTime();
-    seq += 1;
-    current = { ts, text };
-    memos.push(current);
-  };
-  let prevWasPlain = false;
   for (const rawLine of String(content).replace(/\r\n?/g, '\n').split('\n')) {
     const line = rawLine.replace(/\s+$/, '');
-    if (!line.trim()) { prevWasPlain = false; continue; }
-    if (/^#{1,6}\s/.test(line)) { prevWasPlain = false; continue; }
     let mm;
-    if ((mm = /^[-*]\s+(?:\[[ xX]\]\s*)?(\d{1,2}):(\d{2})(?:\s+|$)(.*)$/.exec(line))) {
-      push(mm[3], Math.min(+mm[1], 23), Math.min(+mm[2], 59));
-      prevWasPlain = false;
-    } else if ((mm = /^[-*]\s+(?:\[[ xX]\]\s*)?(.*)$/.exec(line))) {
-      if (mm[1].trim()) push(mm[1], 0, 0);
-      prevWasPlain = false;
-    } else if (/^\s/.test(line)) {
-      const text = line.replace(/^\s{1,4}/, '');
-      if (current) current.text += '\n' + text;
-      else if (text.trim()) push(text, 0, 0);
-      prevWasPlain = false;
-    } else {
-      if (prevWasPlain && current) current.text += '\n' + line;
-      else push(line, 0, 0);
-      prevWasPlain = true;
+    if ((mm = /^- (\d{1,2}):(\d{2})(?:\s+(.*))?$/.exec(line))) {
+      const ts = new Date(year, month - 1, day,
+        Math.min(+mm[1], 23), Math.min(+mm[2], 59), seq % 60, Math.floor(seq / 60)).getTime();
+      seq += 1;
+      current = { ts, text: mm[3] || '', source: 'obsidian' };
+      memos.push(current);
+    } else if (/^\t/.test(line)) {
+      if (current) current.text += (current.text ? '\n' : '') + line.replace(/^\t+/, '');
+    } else if (line.trim()) {
+      current = null;
     }
   }
   return memos
-    .map((x) => ({ ts: x.ts, text: x.text.replace(/^\n+|\n+$/g, '').trim() }))
+    .map((x) => ({ ts: x.ts, text: x.text.trim(), source: x.source }))
     .filter((x) => x.text.length > 0);
 }
 
@@ -484,7 +471,7 @@ if (typeof document !== 'undefined') {
       const key = c.ts + '\n' + c.text;
       if (seen.has(key)) { skipped += 1; continue; }
       seen.add(key);
-      await idbPut('memos', { id: newId(), ts: c.ts, text: c.text, imageId: c.imageId || null });
+      await idbPut('memos', { id: newId(), ts: c.ts, text: c.text, imageId: c.imageId || null, source: c.source || null });
       added += 1;
     }
     return { added, skipped };
@@ -510,9 +497,22 @@ if (typeof document !== 'undefined') {
           candidates.push(...parseDailyNote(file.name, await file.text()));
         }
       }
+      // Remove previously imported Obsidian memos first (incl. legacy
+      // imports made before the source marker existed: no image and a
+      // timestamp before Thimo existed). Handwritten memos are kept.
+      const legacyCutoff = new Date(2027, 0, 1).getTime();
+      const stale = memos.filter((x) => x.source === 'obsidian'
+        || (!x.source && !x.imageId && x.ts < legacyCutoff));
+      if (stale.length && !confirm(
+        `以前に取り込んだメモ ${stale.length}件を削除してから取り込み直します。Thimoで書いたメモは消えません。続けますか？`)) {
+        toast('取り込みを中止しました');
+        return;
+      }
+      for (const x of stale) await idbDel('memos', x.id);
+      await reload();
       const { added, skipped } = await addMemosDedup(candidates);
       await reload();
-      toast(`${fileCount}ファイルから ${added}件追加（重複${skipped}件スキップ）`);
+      toast(`${fileCount}ファイルから ${added}件追加（旧取り込み${stale.length}件削除・重複${skipped}件スキップ）`);
     } catch (err) {
       toast('取り込みに失敗しました: ' + err.message);
     }
