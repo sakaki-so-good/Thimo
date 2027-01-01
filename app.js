@@ -623,6 +623,9 @@ if (typeof document !== 'undefined') {
   function fitViewport() {
     const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
     document.body.style.setProperty('--vvh', h + 'px');
+    document.body.style.setProperty('--vvt',
+      (window.visualViewport ? window.visualViewport.offsetTop : 0) + 'px');
+    window.scrollTo(0, 0);
     document.body.classList.toggle('kb-open',
       h < window.innerHeight * 0.85 || h < screen.height * 0.75);
   }
