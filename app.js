@@ -623,13 +623,26 @@ if (typeof document !== 'undefined') {
   function fitViewport() {
     const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
     document.body.style.setProperty('--vvh', h + 'px');
-    document.body.classList.toggle('kb-open', h < window.innerHeight * 0.85);
+    document.body.classList.toggle('kb-open',
+      h < window.innerHeight * 0.85 || h < screen.height * 0.75);
   }
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', fitViewport);
     window.visualViewport.addEventListener('scroll', fitViewport);
   }
   window.addEventListener('orientationchange', fitViewport);
+  document.addEventListener('focusin', (e) => {
+    if (e.target.matches('textarea, input')) document.body.classList.add('kb-open');
+  });
+  document.addEventListener('focusout', (e) => {
+    if (e.target.matches('textarea, input')) {
+      setTimeout(() => {
+        if (!document.activeElement || !document.activeElement.matches('textarea, input')) {
+          document.body.classList.remove('kb-open');
+        }
+      }, 50);
+    }
+  });
   fitViewport();
 
   if ('serviceWorker' in navigator) {
