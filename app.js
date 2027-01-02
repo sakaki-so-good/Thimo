@@ -306,6 +306,175 @@ if (typeof document !== 'undefined') {
     sendBtn.disabled = sending || (!input.value.trim() && !pendingImage);
   }
   input.addEventListener('input', () => { saveDraft(); syncComposer(); });
+
+  /* ---------- send effect ----------
+     The written text lifts off the page and streams into 「一覧」, which
+     bounces as it lands. Purely decorative: it runs on copies, so the
+     page is already blank and writable while it plays. */
+  const FX_MAX_PIECES = 80;
+  const FX_COLORS = ['#111', '#111', '#ff7a59', '#ffc23d', '#4cb8a4', '#6c8cff'];
+  const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const graphemes = (text) => (typeof Intl !== 'undefined' && Intl.Segmenter
+    ? Array.from(new Intl.Segmenter('ja').segment(text), (s) => s.segment)
+    : Array.from(text));
+
+  /* Where each visible character of the textarea sits on screen, grouped
+     into at most about FX_MAX_PIECES pieces. */
+  function measureText() {
+    const box = input.getBoundingClientRect();
+    const mirror = document.createElement('div');
+    const cs = getComputedStyle(input);
+    for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing',
+      'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']) mirror.style[p] = cs[p];
+    Object.assign(mirror.style, {
+      position: 'absolute', visibility: 'hidden', left: '0', top: '0',
+      width: input.clientWidth + 'px', whiteSpace: 'pre-wrap', overflowWrap: 'break-word',
+    });
+    const node = document.createTextNode(input.value);
+    mirror.appendChild(node);
+    document.body.appendChild(mirror);
+    const origin = mirror.getBoundingClientRect();
+    const range = document.createRange();
+    const chars = [];
+    let at = 0;
+    for (const ch of graphemes(input.value)) {
+      const start = at;
+      at += ch.length;
+      if (!ch.trim()) continue;
+      range.setStart(node, start);
+      range.setEnd(node, at);
+      const r = range.getBoundingClientRect();
+      const top = r.top - origin.top - input.scrollTop + box.top;
+      if (top > box.bottom) break;
+      if (top + r.height < box.top) continue;
+      chars.push({ ch, start, end: at, left: r.left - origin.left + box.left, top, width: r.width, height: r.height });
+    }
+    mirror.remove();
+    const size = Math.ceil(chars.length / FX_MAX_PIECES);
+    const pieces = [];
+    for (const c of chars) {
+      const p = pieces[pieces.length - 1];
+      if (p && p.n < size && p.end === c.start && Math.abs(p.top - c.top) < 2) {
+        p.ch += c.ch; p.end = c.end; p.n += 1; p.width = c.left + c.width - p.left;
+      } else {
+        pieces.push({ ...c, n: 1 });
+      }
+    }
+    return pieces;
+  }
+
+  /* Call before the composer is cleared; returns a function that plays. */
+  function prepareSendEffect() {
+    if (reducedMotion()) return (count) => showCount(makeFxLayer(1400), count);
+    const pieces = measureText();
+    const img = $('previewimg');
+    const shot = pendingImage ? { src: img.src, rect: img.getBoundingClientRect() } : null;
+    return (count) => {
+      const layer = makeFxLayer(2600);
+      const base = layer.getBoundingClientRect();
+      const goal = $('tolist').getBoundingClientRect();
+      const gx = goal.left + goal.width / 2, gy = goal.top + goal.height / 2;
+      const spread = Math.min(320, pieces.length * 14);
+      const fly = 620;
+      const launch = (el, r, delay) => {
+        el.style.left = r.left - base.left + 'px';
+        el.style.top = r.top - base.top + 'px';
+        layer.appendChild(el);
+        const dx = gx - (r.left + r.width / 2), dy = gy - (r.top + r.height / 2);
+        // quadratic curve: lift and swing out to the right, then dive in
+        const cx = 50 + Math.random() * 70, cy = -50 - Math.random() * 60;
+        const spin = (Math.random() - .5) * 200;
+        const frames = [];
+        for (let i = 0; i <= 14; i++) {
+          const t = i / 14, u = 1 - t;
+          const x = 2 * u * t * cx + t * t * dx, y = 2 * u * t * cy + t * t * dy;
+          frames.push({
+            transform: `translate(${x}px, ${y}px) rotate(${spin * t * t}deg) scale(${1 - .75 * t * t})`,
+            opacity: t < .85 ? 1 : (1 - t) / .15,
+          });
+        }
+        el.animate(frames, { duration: fly, delay, easing: 'cubic-bezier(.45,.05,.6,1)', fill: 'both' });
+      };
+      if (shot) {
+        const el = document.createElement('img');
+        el.className = 'fx-image';
+        el.src = shot.src;
+        el.style.height = shot.rect.height + 'px';
+        launch(el, shot.rect, 0);
+      }
+      pieces.forEach((p, i) => {
+        const el = document.createElement('span');
+        el.className = 'fx-glyph';
+        el.textContent = p.ch;
+        el.style.lineHeight = p.height + 'px';
+        launch(el, p, pieces.length > 1 ? spread * i / (pieces.length - 1) : 0);
+      });
+      setTimeout(() => land(layer, count), fly + spread - 60);
+    };
+  }
+
+  function makeFxLayer(life) {
+    const layer = document.createElement('div');
+    layer.className = 'fx';
+    layer.setAttribute('aria-hidden', 'true');
+    $('writeview').appendChild(layer); // hidden together with the write view
+    setTimeout(() => layer.remove(), life);
+    return layer;
+  }
+
+  function land(layer, count) {
+    if ($('writeview').hidden) return;
+    if (navigator.vibrate) navigator.vibrate(12);
+    $('tolist').animate([
+      { transform: 'scale(1)', color: '#111' },
+      { transform: 'scale(1.28, .8)', color: '#111', offset: .18 },
+      { transform: 'scale(.9, 1.18) translateY(-4px)', color: '#111', offset: .42 },
+      { transform: 'scale(1.06, .95)', color: '#111', offset: .66 },
+      { transform: 'scale(1)', color: '#bbb' },
+    ], { duration: 620, easing: 'ease-out' });
+    const base = layer.getBoundingClientRect();
+    const goal = $('tolist').getBoundingClientRect();
+    const gx = goal.left + goal.width / 2 - base.left, gy = goal.top + goal.height / 2 - base.top;
+    const dots = count % 10 === 0 ? 28 : 12; // a bigger splash every tenth memo
+    for (let i = 0; i < dots; i++) {
+      const el = document.createElement('i');
+      const size = 5 + Math.random() * 5;
+      el.className = 'fx-dot';
+      Object.assign(el.style, {
+        left: gx - size / 2 + 'px', top: gy - size / 2 + 'px',
+        width: size + 'px', height: size + 'px', background: FX_COLORS[i % FX_COLORS.length],
+      });
+      layer.appendChild(el);
+      const angle = -Math.PI * (.02 + .64 * (i + Math.random()) / dots);
+      const dist = (dots > 12 ? 60 : 42) + Math.random() * 40;
+      const x = Math.cos(angle) * dist, y = Math.sin(angle) * dist;
+      el.animate([
+        { transform: 'translate(0, 0) scale(.4)', opacity: 1 },
+        { transform: `translate(${x}px, ${y}px) scale(1)`, opacity: 1, offset: .5, easing: 'ease-in' },
+        { transform: `translate(${x * 1.15}px, ${y + 22}px) scale(0)`, opacity: 0 },
+      ], { duration: 560 + Math.random() * 240, easing: 'cubic-bezier(.1,.8,.3,1)', fill: 'both' });
+    }
+    showCount(layer, count);
+  }
+
+  function showCount(layer, count) {
+    const base = layer.getBoundingClientRect();
+    const goal = $('tolist').getBoundingClientRect();
+    const el = document.createElement('span');
+    el.className = 'fx-count';
+    el.textContent = `今日 ${count}${count < 10 ? 'つ' : 'こ'}め`;
+    el.style.left = goal.left - base.left + 6 + 'px';
+    el.style.top = goal.top - base.top - 16 + 'px';
+    layer.appendChild(el);
+    const rise = reducedMotion() ? 0 : 10;
+    el.animate([
+      { transform: `translateY(${rise}px)`, opacity: 0 },
+      { transform: 'translateY(0)', opacity: 1, offset: .18 },
+      { transform: 'translateY(0)', opacity: 1, offset: .72 },
+      { transform: `translateY(${-rise}px)`, opacity: 0 },
+    ], { duration: 1300, easing: 'ease-out', fill: 'both' });
+  }
+
   // Enter inserts a newline; only the send button submits.
   async function send() {
     const text = input.value.trim();
@@ -313,25 +482,33 @@ if (typeof document !== 'undefined') {
     sending = true;
     syncComposer();
     if (navigator.vibrate) navigator.vibrate(10);
-    input.classList.add('sending');
-    $('preview').classList.remove('open');
-    let imageId = null;
-    if (pendingImage) {
-      imageId = newId();
-      await idbPut('images', { id: imageId, blob: pendingImage });
-      await idbDel('images', DRAFT_IMAGE_ID);
+    try {
+      let imageId = null;
+      if (pendingImage) {
+        imageId = newId();
+        await idbPut('images', { id: imageId, blob: pendingImage });
+      }
+      await idbPut('memos', { id: newId(), ts: Date.now(), text, imageId });
+      if (imageId) await idbDel('images', DRAFT_IMAGE_ID);
+    } catch (_) {
+      sending = false;
+      syncComposer();
+      toast('保存できませんでした');
+      return;
     }
-    await idbPut('memos', { id: newId(), ts: Date.now(), text, imageId });
-    await new Promise((r) => setTimeout(r, 360));
+    let play = null;
+    try { play = prepareSendEffect(); } catch (_) { /* decoration only */ }
     input.value = '';
     pendingImage = null;
     pendingImageId = null;
+    $('preview').classList.remove('open');
     saveDraft();
-    input.classList.remove('sending');
     sending = false;
     syncComposer();
-    await reload();
     input.focus();
+    await reload();
+    const today = dayKey(Date.now());
+    if (play) play(memos.filter((x) => dayKey(x.ts) === today).length);
   }
   sendBtn.addEventListener('click', send);
 

@@ -32,9 +32,7 @@
     font: inherit; font-size: 17px; line-height: 1.9;
     padding: calc(env(safe-area-inset-top) + 64px) 30px 24px;
     caret-color: #111;
-    transition: opacity .35s ease, transform .35s ease, filter .35s ease;
   }
-  #input.sending { opacity: 0; transform: translateY(-8px); filter: blur(3px); }
   #preview {
     max-width: 680px; width: 100%; margin: 0 auto; padding: 0 30px;
     display: none; align-items: center; gap: 10px;
@@ -61,9 +59,18 @@
   #send {
     border: 0; border-radius: 999px; background: #111; color: #fff;
     font-size: 14px; letter-spacing: .08em; padding: 9px 22px;
-    transition: background .2s, color .2s;
+    transition: background .2s, color .2s, transform .12s ease-out;
   }
+  #send:active:not(:disabled) { transform: scale(.92); }
   #send:disabled { background: #f0f0f0; color: #ccc; }
+
+  /* send effect: the written text flies into 「一覧」 */
+  .fx { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 10; }
+  .fx > * { position: absolute; will-change: transform, opacity; }
+  .fx-glyph { white-space: pre; font-size: 17px; line-height: 1.9; }
+  .fx-image { border-radius: 8px; }
+  .fx-dot { border-radius: 50%; }
+  .fx-count { color: #111; font-size: 12px; letter-spacing: .08em; white-space: nowrap; }
 
   /* ---------- list view ---------- */
   #listview { height: 100%; display: flex; flex-direction: column; }
