@@ -64,13 +64,16 @@
   #send:active:not(:disabled) { transform: scale(.92); }
   #send:disabled { background: #f0f0f0; color: #ccc; }
 
-  /* send effect: the written text flies into 「一覧」 */
+  /* send effect: the page scrunches into a ball that hops into 「一覧」 */
   .fx { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 10; }
-  .fx > * { position: absolute; will-change: transform, opacity; }
-  .fx-glyph { white-space: pre; font-size: 17px; line-height: 1.9; }
+  .fx > * { position: absolute; will-change: transform; }
+  .fx-page { overflow: hidden; white-space: pre-wrap; overflow-wrap: break-word; }
   .fx-image { border-radius: 8px; }
-  .fx-dot { border-radius: 50%; }
-  .fx-count { color: #111; font-size: 12px; letter-spacing: .08em; white-space: nowrap; }
+  .fx-ball { border-radius: 50%; background: #111; }
+  .fx-count {
+    background: #111; color: #fff; font-size: 12px; letter-spacing: .06em; line-height: 1;
+    white-space: nowrap; padding: 8px 12px; border-radius: 999px; transform-origin: 20px 100%;
+  }
 
   /* ---------- list view ---------- */
   #listview { height: 100%; display: flex; flex-direction: column; }
