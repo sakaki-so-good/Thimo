@@ -311,6 +311,24 @@ if (typeof document !== 'undefined') {
      The page scrunches up into a little ball, which hops into 「一覧」
      and makes it go "pokon". Purely decorative: it runs on copies, so
      the page is already blank and writable while it plays. */
+  /* iOS Safari has no vibrate(); toggling a native switch gives a light
+     tap on versions that allow it. The switch is removed at once so it
+     cannot bring back the form accessory bar. */
+  function haptic(pattern) {
+    try {
+      if (navigator.vibrate) { navigator.vibrate(pattern); return; }
+      const label = document.createElement('label');
+      label.style.display = 'none';
+      const toggle = document.createElement('input');
+      toggle.type = 'checkbox';
+      toggle.setAttribute('switch', '');
+      label.appendChild(toggle);
+      document.head.appendChild(label);
+      label.click();
+      label.remove();
+    } catch (_) { /* decoration only */ }
+  }
+
   const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const BALL = 34, SCRUNCH = 190, HOP = 430;
 
@@ -414,7 +432,7 @@ if (typeof document !== 'undefined') {
 
   function land(layer, count) {
     if ($('writeview').hidden) return;
-    if (navigator.vibrate) navigator.vibrate(14);
+    haptic([24, 50, 14]); // po-kon
     $('tolist').animate([
       { transform: 'scale(1)', color: '#111' },
       { transform: 'translateY(4px) scale(1.35, .55)', color: '#111', offset: .12 },
@@ -456,7 +474,7 @@ if (typeof document !== 'undefined') {
     if (sending || (!text && !pendingImage)) return;
     sending = true;
     syncComposer();
-    if (navigator.vibrate) navigator.vibrate(10);
+    haptic(18);
     try {
       let imageId = null;
       if (pendingImage) {
